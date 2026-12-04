@@ -2151,6 +2151,7 @@ dependencies = [
 name = "myllm-connect"
 version = "0.2.0"
 dependencies = [
+ "auto-launch",
  "axum",
  "base64 0.22.1",
  "dirs 5.0.1",

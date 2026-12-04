@@ -7,6 +7,7 @@
 //! that re-establishes `tailscale serve` after sleep or a network change.
 
 mod awake;
+mod login;
 mod ollama;
 mod pairing;
 mod proxy;
@@ -20,15 +21,17 @@ use serde::Serialize;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry,
 };
-use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::RwLock;
 
 use proxy::ProxyState;
 
 /// Passed by the login item, so a login launch stays in the tray.
-const AUTOSTART_ARG: &str = "--autostart";
+pub(crate) const AUTOSTART_ARG: &str = "--autostart";
+/// Run by the Windows uninstaller (and usable by a macOS "Remove" action):
+/// undo what the app set up outside its own folders, then exit.
+const UNINSTALL_CLEANUP_ARG: &str = "--uninstall-cleanup";
 /// How often to re-check the link while sharing.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -99,7 +102,7 @@ fn prefs(app: &AppHandle) -> Prefs {
     let state = app.state::<AppState>();
     let s = state.settings.lock().unwrap();
     Prefs {
-        autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        autostart: login::is_enabled(app),
         keep_awake: s.keep_awake,
         sharing: s.sharing,
     }
@@ -157,6 +160,15 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
 
     if let tailscale::TailscaleState::Healthy { url } = &ts {
         *state.https_url.write().await = Some(url.clone());
+        // Remember which port the handler points at, so quit/uninstall can
+        // find and remove exactly this handler later.
+        {
+            let mut s = state.settings.lock().unwrap();
+            if s.served_port != Some(port) {
+                s.served_port = Some(port);
+                settings::save(&s);
+            }
+        }
         let token = state.proxy.token.read().await.clone();
         let pair = pairing::pair_url(url, &token, model.as_deref());
         let qr = pairing::qr_svg(&pair).ok();
@@ -201,7 +213,8 @@ async fn stop_sharing(app: AppHandle, state: State<'_, AppState>) -> Result<Pref
 }
 
 async fn stop_serving(app: &AppHandle, state: &AppState) -> Result<(), String> {
-    let res = tokio::task::spawn_blocking(tailscale::stop_serve)
+    let port = state.port;
+    let res = tokio::task::spawn_blocking(move || tailscale::stop_serve(port))
         .await
         .map_err(|e| e.to_string())?;
     if let Err(e) = res {
@@ -223,14 +236,9 @@ fn get_prefs(app: AppHandle) -> Prefs {
 /// Turn login auto-start on or off (the OS stores this, not our settings).
 #[tauri::command]
 fn set_autostart(app: AppHandle, on: bool) -> Result<Prefs, String> {
-    let launcher = app.autolaunch();
-    let r = if on {
-        launcher.enable()
-    } else {
-        launcher.disable()
-    };
+    let r = login::set(&app, on);
     let p = sync_prefs(&app);
-    r.map(|_| p).map_err(|e| e.to_string())
+    r.map(|_| p)
 }
 
 #[tauri::command]
@@ -328,7 +336,30 @@ fn spawn_lifecycle(app: AppHandle) {
     });
 }
 
+/// Take down the `tailscale serve` handler if it still points at our proxy.
+/// The user's intent to share stays saved, so the next launch resumes it.
+fn release_serve(port: Option<u16>) {
+    if let Some(port) = port {
+        let _ = tailscale::stop_serve(port);
+    }
+}
+
+/// `--uninstall-cleanup`: undo what the app set up outside its install folder.
+/// Runs without the UI, before the single-instance check, so it works even
+/// while another copy is still in the tray.
+fn uninstall_cleanup() {
+    let s = settings::load();
+    release_serve(s.served_port);
+    #[cfg(windows)]
+    login::remove_without_app();
+}
+
 pub fn run() {
+    if std::env::args().any(|a| a == UNINSTALL_CLEANUP_ARG) {
+        uninstall_cleanup();
+        return;
+    }
+
     let token = pairing::load_or_mint();
     let proxy_state = ProxyState::new(token);
 
@@ -486,6 +517,16 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running MyLLM Connect");
+        .build(tauri::generate_context!())
+        .expect("error while building MyLLM Connect")
+        .run(|app, event| {
+            // Quitting takes the auth proxy down with us, so the tailnet
+            // handler must go too: left behind, it would expose whatever binds
+            // this loopback port next with no key check. Sharing resumes on
+            // the next launch (the intent is still saved).
+            if let RunEvent::Exit = event {
+                let port = app.state::<AppState>().port;
+                release_serve(Some(port));
+            }
+        });
 }

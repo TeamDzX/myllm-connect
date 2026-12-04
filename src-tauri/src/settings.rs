@@ -12,11 +12,21 @@ pub struct Settings {
     pub sharing: bool,
     /// Hold off idle sleep while sharing, so the phone can still reach us.
     pub keep_awake: bool,
+    /// The loopback port `tailscale serve` was last pointed at. The proxy port
+    /// can differ between launches (fallback when 11435 is taken), so cleanup
+    /// after quit or uninstall needs this to find — and only remove — our handler.
+    pub served_port: Option<u16>,
+}
+
+/// Per-user folder holding the token, settings and onboarding marker.
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MyLLM Connect")
 }
 
 fn path() -> PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("MyLLM Connect").join("settings.json")
+    data_dir().join("settings.json")
 }
 
 /// Load saved settings; a missing or unreadable file means defaults.

@@ -33,6 +33,9 @@ tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
+# Same version tauri-plugin-autostart already pulls in; used directly on Windows
+# to pin login start to the current user's Run key (see src/login.rs).
+auto-launch = "0.6"
 
 [profile.release]
 strip = true

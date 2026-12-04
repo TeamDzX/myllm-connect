@@ -38,7 +38,8 @@
     "windows": {
       "certificateThumbprint": null,
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
       }
     },
     "macOS": {
