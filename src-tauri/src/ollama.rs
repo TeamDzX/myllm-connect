@@ -54,14 +54,11 @@ fn candidates() -> Vec<PathBuf> {
 
 /// Whether an Ollama install exists on disk (binary or, on macOS, the app).
 pub fn installed() -> bool {
-    if candidates().iter().any(|p| p.exists()) {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     if std::path::Path::new("/Applications/Ollama.app").exists() {
         return true;
     }
-    false
+    candidates().iter().any(|p| p.exists())
 }
 
 /// Resolve the actionable state by probing the local endpoint, then disk.
