@@ -7,6 +7,14 @@
 # macOS (.dmg): signed (Developer ID Application) + notarized + stapled in CI
 #   via tauri-action. Universal (Intel + Apple Silicon). Requires the APPLE_*
 #   repo secrets listed on the job below.
+#
+# Permanent website links: each release also carries the installers under
+# names that never change, so the website links point at
+#   https://github.com/TeamDzX/myllm-connect/releases/latest/download/MyLLM-Connect-mac.dmg
+#   https://github.com/TeamDzX/myllm-connect/releases/latest/download/MyLLM-Connect-windows-setup.exe
+# and follow each new release once it is published (drafts are not "latest").
+# A locally built macOS dmg needs the same copy uploaded by hand:
+#   gh release upload vX.Y.Z "MyLLM-Connect-mac.dmg" --clobber
 
 name: release
 on:
@@ -38,6 +46,13 @@ jobs:
           releaseName: "MyLLM Connect ${{ github.ref_name }}"
           releaseDraft: true
           args: --bundles nsis
+      - name: Fixed-name copy for the website's permanent download link
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe MyLLM-Connect-windows-setup.exe
+          gh release upload "$GITHUB_REF_NAME" MyLLM-Connect-windows-setup.exe --clobber
 
   macos:
     # Enable by setting the repo *variable* MACOS_CI_SIGNING=true once the
@@ -71,3 +86,9 @@ jobs:
           releaseName: "MyLLM Connect ${{ github.ref_name }}"
           releaseDraft: true
           args: --bundles dmg --target universal-apple-darwin
+      - name: Fixed-name copy for the website's permanent download link
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg MyLLM-Connect-mac.dmg
+          gh release upload "$GITHUB_REF_NAME" MyLLM-Connect-mac.dmg --clobber
