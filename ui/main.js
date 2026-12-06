@@ -87,7 +87,7 @@ function render(res) {
   const ts = res.tailscale;
   if (ts.state === "healthy" && res.qr_svg) {
     $("qr").innerHTML = res.qr_svg;
-    $("modelLine").textContent = res.model ? "Sharing: " + res.model : "";
+    renderModels(res);
     setStatus("green", "Ready to pair");
     show("paired");
     if (onboarding) { // first successful setup — don't show the wizard again
@@ -119,6 +119,28 @@ function render(res) {
         null, null);
   }
 }
+
+// The model picker: every model Ollama has, with the shared one selected.
+function renderModels(res) {
+  const sel = $("modelSelect");
+  sel.replaceChildren(...(res.models || []).map((m) => {
+    const o = document.createElement("option");
+    o.value = o.textContent = m;
+    return o;
+  }));
+  sel.value = res.model || "";
+  sel.disabled = (res.models || []).length < 2;
+}
+
+$("modelSelect").onchange = async (e) => {
+  show("working");
+  setStatus("amber", "Switching model…");
+  try {
+    render(await invoke("set_model", { model: e.target.value }));
+  } catch (err) {
+    guide("Couldn’t switch the model: " + err, null, null);
+  }
+};
 
 function guide(text, btnLabel, btnUrl) {
   setStatus("red", "Action needed");

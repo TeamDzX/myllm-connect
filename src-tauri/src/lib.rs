@@ -65,7 +65,10 @@ struct ShareResult {
     /// Present when ready to pair.
     pair_url: Option<String>,
     qr_svg: Option<String>,
+    /// The model the QR shares (the user's pick, else Ollama's first).
     model: Option<String>,
+    /// Every model Ollama has, for the window's picker.
+    models: Vec<String>,
     ollama_up: bool,
 }
 
@@ -156,7 +159,9 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let model = proxy::first_model().await;
+    let models = proxy::models().await.unwrap_or_default();
+    let saved = state.settings.lock().unwrap().model.clone();
+    let model = ollama::pick_model(&models, saved.as_deref());
 
     if let tailscale::TailscaleState::Healthy { url } = &ts {
         *state.https_url.write().await = Some(url.clone());
@@ -177,6 +182,7 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
             pair_url: Some(pair),
             qr_svg: qr,
             model,
+            models,
             ollama_up,
         });
     }
@@ -186,6 +192,7 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
         pair_url: None,
         qr_svg: None,
         model,
+        models,
         ollama_up,
     })
 }
@@ -283,8 +290,24 @@ fn open_url(url: String) -> Result<(), String> {
 
 /// Local-model readiness for the first-run flow (installed / running / model).
 #[tauri::command]
-async fn ollama_status() -> ollama::OllamaState {
-    ollama::status().await
+async fn ollama_status(state: State<'_, AppState>) -> Result<ollama::OllamaState, String> {
+    let saved = state.settings.lock().unwrap().model.clone();
+    Ok(ollama::status(saved.as_deref()).await)
+}
+
+/// Remember which model to share, then re-render the QR with it.
+#[tauri::command]
+async fn set_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<ShareResult, String> {
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.model = Some(model);
+        settings::save(&s);
+    }
+    start_sharing(app, state).await
 }
 
 /// Whether the first-run flow has been completed before.
@@ -413,6 +436,7 @@ pub fn run() {
             rotate_key,
             open_url,
             ollama_status,
+            set_model,
             is_onboarded,
             set_onboarded,
             get_prefs,
