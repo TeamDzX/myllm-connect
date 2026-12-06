@@ -13,7 +13,9 @@ mod pairing;
 mod proxy;
 mod settings;
 mod tailscale;
+mod update;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -34,6 +36,8 @@ pub(crate) const AUTOSTART_ARG: &str = "--autostart";
 const UNINSTALL_CLEANUP_ARG: &str = "--uninstall-cleanup";
 /// How often to re-check the link while sharing.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often to ask GitHub whether a newer version is out.
+const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// App-wide state shared with Tauri commands.
 struct AppState {
@@ -47,14 +51,39 @@ struct AppState {
     proxy_error: Option<String>,
     settings: Mutex<settings::Settings>,
     awake: awake::KeepAwake,
+    /// Result of the last check that the secure link reaches us from outside
+    /// (None = not checked yet since sharing started).
+    link_ok: RwLock<Option<bool>>,
+    /// A newer published release, once the update check has found one.
+    update: RwLock<Option<update::Update>>,
+    /// Set after one automatic Ollama start, until Ollama answers again, so a
+    /// broken install is started once per outage rather than every minute.
+    ollama_restart_tried: AtomicBool,
 }
 
 /// Tray items we update as state changes.
 struct Tray {
+    menu: Menu<Wry>,
     status: MenuItem<Wry>,
     stop: MenuItem<Wry>,
     login: CheckMenuItem<Wry>,
     awake: CheckMenuItem<Wry>,
+    /// "Update available" — added to the top of the menu when one is found.
+    update: MenuItem<Wry>,
+    update_shown: AtomicBool,
+}
+
+/// Overall health, shown as the tray icon's badge (SPEC §4.2).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Level {
+    /// Not sharing: the plain icon.
+    Off,
+    /// Sharing and the link answers: green.
+    Good,
+    /// Sharing, but the link isn't answering right now: amber, retrying.
+    Reconnecting,
+    /// Something needs the user: red.
+    Action,
 }
 
 #[derive(Serialize, Clone)]
@@ -65,8 +94,18 @@ struct ShareResult {
     /// Present when ready to pair.
     pair_url: Option<String>,
     qr_svg: Option<String>,
+    /// The model the QR shares (the user's pick, else Ollama's first).
     model: Option<String>,
+    /// Every model Ollama has, for the window's picker.
+    models: Vec<String>,
     ollama_up: bool,
+    /// The shared model is in memory now (answers at once) rather than
+    /// loading on the phone's first message.
+    model_loaded: bool,
+    /// Last check that the secure link answers from outside; None = pending.
+    link_ok: Option<bool>,
+    /// Seconds since the phone last used the link; None = not since launch.
+    last_used_secs_ago: Option<u64>,
 }
 
 /// User preferences as the window and tray show them.
@@ -77,24 +116,67 @@ struct Prefs {
     sharing: bool,
 }
 
-/// Reflect the current state in the tray's status line and tooltip.
-fn set_tray_status(app: &AppHandle, text: &str) {
+/// The tray icon for a level. macOS keeps its monochrome template icon when
+/// not sharing and shows a badged one otherwise; other platforms badge the
+/// colour app icon.
+fn tray_icon(app: &AppHandle, level: Level) -> Option<(tauri::image::Image<'static>, bool)> {
+    let bytes: Option<&'static [u8]> = match level {
+        #[cfg(target_os = "macos")]
+        Level::Off => Some(include_bytes!("../icons/tray-template.png")),
+        #[cfg(not(target_os = "macos"))]
+        Level::Off => None,
+        #[cfg(target_os = "macos")]
+        Level::Good => Some(include_bytes!("../icons/status/mac-green.png")),
+        #[cfg(target_os = "macos")]
+        Level::Reconnecting => Some(include_bytes!("../icons/status/mac-amber.png")),
+        #[cfg(target_os = "macos")]
+        Level::Action => Some(include_bytes!("../icons/status/mac-red.png")),
+        #[cfg(not(target_os = "macos"))]
+        Level::Good => Some(include_bytes!("../icons/status/win-green.png")),
+        #[cfg(not(target_os = "macos"))]
+        Level::Reconnecting => Some(include_bytes!("../icons/status/win-amber.png")),
+        #[cfg(not(target_os = "macos"))]
+        Level::Action => Some(include_bytes!("../icons/status/win-red.png")),
+    };
+    let template = cfg!(target_os = "macos") && level == Level::Off;
+    match bytes {
+        Some(b) => tauri::image::Image::from_bytes(b)
+            .ok()
+            .map(|i| (i, template)),
+        None => app
+            .default_window_icon()
+            .map(|i| (i.clone().to_owned(), false)),
+    }
+}
+
+/// Reflect the current state in the tray's icon, status line and tooltip.
+fn set_tray_status(app: &AppHandle, level: Level, text: &str) {
     if let Some(tray) = app.try_state::<Tray>() {
         let _ = tray.status.set_text(text);
     }
     if let Some(tray) = app.tray_by_id("main") {
         let _ = tray.set_tooltip(Some(format!("MyLLM Connect — {text}")));
+        if let Some((icon, template)) = tray_icon(app, level) {
+            let _ = tray.set_icon(Some(icon));
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_icon_as_template(template);
+            #[cfg(not(target_os = "macos"))]
+            let _ = template;
+        }
     }
 }
 
-/// One-line tray summary of a share attempt.
-fn tray_text(res: &ShareResult) -> &'static str {
+/// Tray level and one-line summary of a share attempt.
+fn tray_text(res: &ShareResult) -> (Level, &'static str) {
     if res.pair_url.is_some() {
-        "Sharing — ready to pair"
+        match res.link_ok {
+            Some(false) => (Level::Reconnecting, "Sharing — reconnecting…"),
+            _ => (Level::Good, "Sharing — ready to pair"),
+        }
     } else if !res.ollama_up || res.model.is_none() {
-        "Action needed: local model"
+        (Level::Action, "Action needed: local model")
     } else {
-        "Action needed: secure link"
+        (Level::Action, "Action needed: secure link")
     }
 }
 
@@ -141,7 +223,33 @@ fn set_sharing(state: &AppState, on: bool) {
 async fn start_sharing(app: AppHandle, state: State<'_, AppState>) -> Result<ShareResult, String> {
     let res = share(&state).await;
     after_share(&app, &state, &res);
+    if matches!(&res, Ok(r) if r.pair_url.is_some()) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { check_link(&app).await });
+    }
     res
+}
+
+/// Prove the secure link answers from outside, remember the result, and tell
+/// the tray and window. A change of answer re-renders the window.
+async fn check_link(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(url) = state.https_url.read().await.clone() else {
+        return;
+    };
+    let token = state.proxy.token.read().await.clone();
+    let ok = proxy::link_works(&url, &token).await;
+    *state.link_ok.write().await = Some(ok);
+    if !state.settings.lock().unwrap().sharing {
+        return;
+    }
+    let (level, text) = if ok {
+        (Level::Good, "Sharing — ready to pair")
+    } else {
+        (Level::Reconnecting, "Sharing — reconnecting…")
+    };
+    set_tray_status(app, level, text);
+    let _ = app.emit("link-checked", ok);
 }
 
 async fn share(state: &AppState) -> Result<ShareResult, String> {
@@ -156,7 +264,15 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let model = proxy::first_model().await;
+    let models = proxy::models().await.unwrap_or_default();
+    let saved = state.settings.lock().unwrap().model.clone();
+    let model = ollama::pick_model(&models, saved.as_deref());
+    let model_loaded = match &model {
+        Some(m) => proxy::loaded_models().await.iter().any(|l| l == m),
+        None => false,
+    };
+    let link_ok = *state.link_ok.read().await;
+    let last_used_secs_ago = state.proxy.last_used_secs_ago();
 
     if let tailscale::TailscaleState::Healthy { url } = &ts {
         *state.https_url.write().await = Some(url.clone());
@@ -177,7 +293,11 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
             pair_url: Some(pair),
             qr_svg: qr,
             model,
+            models,
             ollama_up,
+            model_loaded,
+            link_ok,
+            last_used_secs_ago,
         });
     }
 
@@ -186,7 +306,11 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
         pair_url: None,
         qr_svg: None,
         model,
+        models,
         ollama_up,
+        model_loaded,
+        link_ok: None,
+        last_used_secs_ago,
     })
 }
 
@@ -195,12 +319,13 @@ async fn share(state: &AppState) -> Result<ShareResult, String> {
 fn after_share(app: &AppHandle, state: &AppState, res: &Result<ShareResult, String>) {
     match res {
         Ok(r) => {
-            set_tray_status(app, tray_text(r));
+            let (level, text) = tray_text(r);
+            set_tray_status(app, level, text);
             if r.pair_url.is_some() {
                 set_sharing(state, true);
             }
         }
-        Err(_) => set_tray_status(app, "Action needed"),
+        Err(_) => set_tray_status(app, Level::Action, "Action needed"),
     }
     sync_prefs(app);
 }
@@ -218,12 +343,13 @@ async fn stop_serving(app: &AppHandle, state: &AppState) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     if let Err(e) = res {
-        set_tray_status(app, "Action needed: couldn't stop sharing");
+        set_tray_status(app, Level::Action, "Action needed: couldn't stop sharing");
         return Err(format!("Couldn't stop sharing: {e}"));
     }
     set_sharing(state, false);
     *state.https_url.write().await = None;
-    set_tray_status(app, "Not sharing");
+    *state.link_ok.write().await = None;
+    set_tray_status(app, Level::Off, "Not sharing");
     sync_prefs(app);
     Ok(())
 }
@@ -283,8 +409,24 @@ fn open_url(url: String) -> Result<(), String> {
 
 /// Local-model readiness for the first-run flow (installed / running / model).
 #[tauri::command]
-async fn ollama_status() -> ollama::OllamaState {
-    ollama::status().await
+async fn ollama_status(state: State<'_, AppState>) -> Result<ollama::OllamaState, String> {
+    let saved = state.settings.lock().unwrap().model.clone();
+    Ok(ollama::status(saved.as_deref()).await)
+}
+
+/// Remember which model to share, then re-render the QR with it.
+#[tauri::command]
+async fn set_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<ShareResult, String> {
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.model = Some(model);
+        settings::save(&s);
+    }
+    start_sharing(app, state).await
 }
 
 /// Whether the first-run flow has been completed before.
@@ -325,15 +467,99 @@ fn spawn_lifecycle(app: AppHandle) {
             let state = app.state::<AppState>();
             let sharing = state.settings.lock().unwrap().sharing;
             if sharing {
+                restart_ollama_if_down(&state).await;
                 let res = share(&state).await;
                 after_share(&app, &state, &res);
-                if let Ok(r) = res {
+                if matches!(&res, Ok(r) if r.pair_url.is_some()) {
+                    check_link(&app).await;
+                }
+                // Re-read so the window gets the fresh link answer too.
+                if let Ok(mut r) = res {
+                    r.link_ok = *state.link_ok.read().await;
                     let _ = app.emit("share-updated", r);
                 }
             }
             tokio::time::sleep(HEALTH_INTERVAL).await;
         }
     });
+}
+
+/// SPEC §4.3: if Ollama stopped while we share, start it once and give it a
+/// moment. One try per outage: if it still doesn't answer, the normal
+/// "local model" guidance takes over.
+async fn restart_ollama_if_down(state: &AppState) {
+    if proxy::ollama_up().await {
+        state.ollama_restart_tried.store(false, Ordering::Relaxed);
+        return;
+    }
+    if !proxy::upstream_is_local() || state.ollama_restart_tried.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if tokio::task::spawn_blocking(ollama::start)
+        .await
+        .unwrap_or(false)
+    {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if proxy::ollama_up().await {
+                return;
+            }
+        }
+    }
+}
+
+/// Ask GitHub for a newer release on launch (after a short pause) and then
+/// daily; when one exists, add it to the top of the tray menu and tell the
+/// window.
+fn spawn_update_check(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            let off = app
+                .state::<AppState>()
+                .settings
+                .lock()
+                .unwrap()
+                .no_update_check;
+            if !off {
+                if let Some(u) = update::check().await {
+                    show_update(&app, &u);
+                    *app.state::<AppState>().update.write().await = Some(u);
+                }
+            }
+            tokio::time::sleep(UPDATE_INTERVAL).await;
+        }
+    });
+}
+
+fn show_update(app: &AppHandle, u: &update::Update) {
+    if let Some(tray) = app.try_state::<Tray>() {
+        let _ = tray.update.set_text(format!(
+            "Update available: version {} — download",
+            u.version
+        ));
+        if !tray.update_shown.swap(true, Ordering::Relaxed) {
+            let _ = tray.menu.insert(&tray.update, 0);
+        }
+    }
+    let _ = app.emit("update-available", u);
+}
+
+/// The update the check found, if any (for a window opened later).
+#[tauri::command]
+async fn get_update(state: State<'_, AppState>) -> Result<Option<update::Update>, String> {
+    Ok(state.update.read().await.clone())
+}
+
+/// Put the pairing link on the clipboard, for pasting into MyLLM when the
+/// camera can't scan. Only a pairing link is accepted.
+#[tauri::command]
+fn copy_pairing_link(app: AppHandle, link: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    if !link.starts_with("myllm://pair?") {
+        return Err("that isn't a pairing link".into());
+    }
+    app.clipboard().write_text(link).map_err(|e| e.to_string())
 }
 
 /// Take down the `tailscale serve` handler if it still points at our proxy.
@@ -393,6 +619,7 @@ pub fn run() {
             show_window(app);
         }))
         // macOS uses a LaunchAgent (the plugin's default); Windows a Run key.
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
             tauri_plugin_autostart::Builder::new()
                 .args([AUTOSTART_ARG])
@@ -405,6 +632,9 @@ pub fn run() {
             proxy_error,
             settings: Mutex::new(settings::load()),
             awake: awake::KeepAwake::default(),
+            link_ok: RwLock::new(None),
+            update: RwLock::new(None),
+            ollama_restart_tried: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             start_sharing,
@@ -413,6 +643,9 @@ pub fn run() {
             rotate_key,
             open_url,
             ollama_status,
+            set_model,
+            get_update,
+            copy_pairing_link,
             is_onboarded,
             set_onboarded,
             get_prefs,
@@ -441,6 +674,8 @@ pub fn run() {
                 None::<&str>,
             )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let update_item =
+                MenuItem::with_id(app, "update", "Update available", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -456,10 +691,13 @@ pub fn run() {
                 ],
             )?;
             app.manage(Tray {
+                menu: menu.clone(),
                 status,
                 stop,
                 login,
                 awake,
+                update: update_item,
+                update_shown: AtomicBool::new(false),
             });
 
             // Menubar icon: a monochrome *template* on macOS so it adapts to
@@ -477,6 +715,9 @@ pub fn run() {
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_window(app),
+                    "update" => {
+                        let _ = open_url(update::DOWNLOAD_URL.to_string());
+                    }
                     "stop" => {
                         let app = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -509,6 +750,7 @@ pub fn run() {
                 show_window(app.handle());
             }
             spawn_lifecycle(app.handle().clone());
+            spawn_update_check(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

@@ -23,6 +23,12 @@ It does three things:
 
 Once paired it stays out of the way: sharing resumes when the app starts, it re-checks the link every minute (so it recovers after sleep or a network change), and the menubar/tray lets you **open it at login**, **keep the computer awake while sharing**, or **stop sharing**.
 
+Running Ollama on a different address or port? MyLLM Connect reads the same `OLLAMA_HOST` variable Ollama does (for example `127.0.0.1:11500`). Apps opened from the Dock or Start menu often don't see variables set in a terminal, so you can also put `"ollama_host": "127.0.0.1:11500"` in `settings.json` in the app's data folder (`~/Library/Application Support/MyLLM Connect/` on macOS, `%APPDATA%\MyLLM Connect\` on Windows), then reopen the app.
+
+The window shows which model you're sharing (pick another from the list), whether it's already loaded, and when your phone last connected. The menubar/tray icon turns green while sharing, amber while the link is reconnecting, and red when something needs you. If Ollama stops while you're sharing, MyLLM Connect starts it again once. Can't scan the QR? **Copy pairing link instead** and paste it into MyLLM → Pair a Backend (keep it private: it contains your access key).
+
+MyLLM Connect asks GitHub once a day whether a newer version is out and, if so, shows a download link; it never installs anything by itself. To turn that off, put `"no_update_check": true` in the same `settings.json`.
+
 Your prompts go straight from your phone to your own machine. Nothing runs in our cloud; we never see your data.
 
 ## Why HTTPS matters

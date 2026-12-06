@@ -87,8 +87,10 @@ function render(res) {
   const ts = res.tailscale;
   if (ts.state === "healthy" && res.qr_svg) {
     $("qr").innerHTML = res.qr_svg;
-    $("modelLine").textContent = res.model ? "Sharing: " + res.model : "";
-    setStatus("green", "Ready to pair");
+    pairLink = res.pair_url;
+    renderModels(res);
+    renderDetails(res);
+    setLinkStatus(res.link_ok);
     show("paired");
     if (onboarding) { // first successful setup — don't show the wizard again
       onboarding = false;
@@ -119,6 +121,77 @@ function render(res) {
         null, null);
   }
 }
+
+// The pairing link behind the QR, for "Copy pairing link instead".
+let pairLink = null;
+
+// Green once the secure link is proven to answer; amber while it doesn't.
+function setLinkStatus(ok) {
+  if (ok === false) setStatus("amber", "Reconnecting… your phone can’t reach this computer right now");
+  else setStatus("green", "Ready to pair");
+}
+
+// "Ready now" vs "loads on first message", and when the phone last used it.
+function renderDetails(res) {
+  $("warmLine").textContent = res.model_loaded
+    ? "Loaded and ready to answer"
+    : "Loads when your phone first asks (can take a few seconds)";
+  const s = res.last_used_secs_ago;
+  $("lastUsedLine").textContent =
+    s == null ? "Your phone hasn’t connected since MyLLM Connect started"
+    : s < 90 ? "Your phone connected just now"
+    : s < 3600 ? `Your phone last connected ${Math.round(s / 60)} min ago`
+    : s < 86400 ? `Your phone last connected ${Math.round(s / 3600)} h ago`
+    : `Your phone last connected ${Math.round(s / 86400)} days ago`;
+}
+
+// The model picker: every model Ollama has, with the shared one selected.
+function renderModels(res) {
+  const sel = $("modelSelect");
+  if (document.activeElement === sel) return; // don't redraw under the user's pointer
+  sel.replaceChildren(...(res.models || []).map((m) => {
+    const o = document.createElement("option");
+    o.value = o.textContent = m;
+    return o;
+  }));
+  sel.value = res.model || "";
+  sel.disabled = (res.models || []).length < 2;
+}
+
+$("modelSelect").onchange = async (e) => {
+  show("working");
+  setStatus("amber", "Switching model…");
+  try {
+    render(await invoke("set_model", { model: e.target.value }));
+  } catch (err) {
+    guide("Couldn’t switch the model: " + err, null, null);
+  }
+};
+
+$("copyBtn").onclick = async () => {
+  if (!pairLink) return;
+  try {
+    await invoke("copy_pairing_link", { link: pairLink });
+    $("copyBtn").textContent = "Copied — paste it in MyLLM → Pair a Backend. Keep it private.";
+  } catch (e) {
+    $("copyBtn").textContent = "Couldn’t copy: " + e;
+  }
+  setTimeout(() => { $("copyBtn").textContent = "Copy pairing link instead"; }, 6000);
+};
+
+// ---- Update available (checked by the app on launch and daily) ----
+function showUpdate(u) {
+  if (!u) return;
+  $("updateVersion").textContent = u.version;
+  $("updateBtn").onclick = () => invoke("open_url", { url: u.url });
+  $("updateBar").classList.remove("hidden");
+}
+listen("update-available", (e) => showUpdate(e.payload));
+invoke("get_update").then(showUpdate).catch(() => {});
+
+listen("link-checked", (e) => {
+  if (current === "paired") setLinkStatus(e.payload);
+});
 
 function guide(text, btnLabel, btnUrl) {
   setStatus("red", "Action needed");
