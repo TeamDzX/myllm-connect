@@ -23,6 +23,8 @@ pub struct Settings {
     /// The model the user picked to share; None (or one Ollama no longer
     /// has) means the first model Ollama lists.
     pub model: Option<String>,
+    /// Don't ask GitHub whether a newer version is out (on by default).
+    pub no_update_check: bool,
 }
 
 /// Per-user folder holding the token, settings and onboarding marker.

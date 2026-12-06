@@ -10,8 +10,9 @@
 //! This is a direct port of `handrun/auth_proxy.py`, which we validated
 //! end-to-end against the live iOS app.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::Body,
@@ -69,6 +70,13 @@ fn ollama_base_url(raw: Option<&str>) -> String {
     }
 }
 
+/// Ollama is configured on this machine (not another computer), so starting
+/// it ourselves makes sense.
+pub fn upstream_is_local() -> bool {
+    let u = upstream();
+    u.contains("://127.0.0.1:") || u.contains("://localhost:") || u.contains("://[::1]:")
+}
+
 /// `host:port` / `[v6]:port` / `:port` → (host, port); None when there is no
 /// usable port (a bare host, or a bare IPv6 address).
 fn split_host_port(s: &str) -> Option<(&str, u16)> {
@@ -94,6 +102,19 @@ pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 pub struct ProxyState {
     pub token: Arc<RwLock<String>>,
     client: reqwest::Client,
+    /// Unix seconds of the last request the phone made with the right key
+    /// (0 = none since launch). Our own link checks don't count.
+    last_used: Arc<AtomicU64>,
+}
+
+/// Marks the app's own link self-check, so it isn't mistaken for the phone.
+pub const PROBE_HEADER: &str = "x-myllm-connect-probe";
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl ProxyState {
@@ -106,6 +127,15 @@ impl ProxyState {
                 .connect_timeout(Duration::from_secs(5))
                 .build()
                 .unwrap_or_default(),
+            last_used: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Seconds since the phone last used the link; None if not since launch.
+    pub fn last_used_secs_ago(&self) -> Option<u64> {
+        match self.last_used.load(Ordering::Relaxed) {
+            0 => None,
+            t => Some(now_secs().saturating_sub(t)),
         }
     }
 }
@@ -178,6 +208,9 @@ async fn forward(State(state): State<ProxyState>, req: Request) -> Response {
     let mut headers = req.headers().clone();
     headers.remove(axum::http::header::AUTHORIZATION);
     headers.remove(axum::http::header::HOST);
+    if headers.remove(PROBE_HEADER).is_none() {
+        state.last_used.store(now_secs(), Ordering::Relaxed);
+    }
 
     // Refuse a declared oversize body before reading any of it; a chunked
     // body with no length is cut off once it passes the same limit.
@@ -259,6 +292,49 @@ fn probe_client() -> &'static reqwest::Client {
 pub async fn ollama_up() -> bool {
     probe_client()
         .get(format!("{}/api/tags", upstream()))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// Names of the models Ollama has loaded in memory right now (`/api/ps`).
+pub async fn loaded_models() -> Vec<String> {
+    async fn fetch() -> Option<Vec<String>> {
+        let v: serde_json::Value = probe_client()
+            .get(format!("{}/api/ps", upstream()))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        Some(
+            v.get("models")?
+                .as_array()?
+                .iter()
+                .filter_map(|m| m.get("name")?.as_str().map(String::from))
+                .collect(),
+        )
+    }
+    fetch().await.unwrap_or_default()
+}
+
+/// Does the phone's address actually reach us? Calls the secure link from
+/// this machine, with the key, the way the phone would; marked as a probe so
+/// it doesn't count as the phone using it.
+pub async fn link_works(https_url: &str, token: &str) -> bool {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default()
+    });
+    client
+        .get(format!("{}/api/version", https_url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .header(PROBE_HEADER, "1")
         .send()
         .await
         .map(|r| r.status().is_success())
